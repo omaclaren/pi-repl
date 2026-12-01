@@ -109,7 +109,7 @@ You can ask in plain language, and Pi picks the tool and its parameters.
 | Tool | What it does |
 |------|--------------|
 | `repl_start` | Start or reuse a session for a given runtime, and wait for its prompt |
-| `repl_status` | Show which sessions are running, with their record and history |
+| `repl_status` | Show which sessions are running, with their record and history, and other clients' new entries |
 | `repl_send` | Run code in a running session |
 | `repl_input` | Answer the READ an LFortran cell is waiting on |
 | `repl_history` | Read a session's record: a list of its entries, or one in full |
@@ -118,9 +118,9 @@ You can ask in plain language, and Pi picks the tool and its parameters.
 
 ## What the agent is told
 
-For the sessions it has started or sent to, the agent is also told what has happened since it last looked. This comes when a run starts (you send a prompt while the agent is idle) and with each `repl_send` result. It includes pane text the agent hasn't seen, such as what you typed or output that arrived late, and other clients' entries in the shared record: your sends from another Pi conversation, `agent-repl send`, Pi Studio's sends and notes, and other agents' sends, each with who sent it, its code and its output. Pane text is labelled as untrusted terminal text, and entries as data, not instructions. At a run's start, Pi shows you each as one line, and Ctrl+O shows the rest.
+For the sessions it has started or sent to, the agent is also told what has happened since it last looked. This comes when a run starts (you send a prompt while the agent is idle) and with each `repl_send` result, and a `repl_status` result tells it of new record entries in the session it asked about. It includes pane text the agent hasn't seen, such as what you typed or output that arrived late, and other clients' entries in the shared record: your sends from another Pi conversation, `agent-repl send`, Pi Studio's sends and notes, and other agents' sends, each with who sent it, its code and its output. Pane text is labelled as untrusted terminal text, and entries as data, not instructions. At a run's start, Pi shows you each as one line, and Ctrl+O shows the rest.
 
-So pane text, including anything you type there, and other people's code and output reach the agent's model provider, even with a prompt that has nothing to do with the REPL. `PI_REPL_PANE_ACTIVITY` and `PI_REPL_RECORD_ACTIVITY` ([Settings](#settings)) limit this to sends, or turn it off. [How pi-repl works](docs/details.md#what-the-agent-is-told) gives the limits and timing.
+So pane text, including anything you type there, and other people's code and output reach the agent's model provider, even with a prompt that has nothing to do with the REPL. `PI_REPL_PANE_ACTIVITY` and `PI_REPL_RECORD_ACTIVITY` ([Settings](#settings)) limit this to the agent's sends and status checks, or turn it off. Turning them off stops these reports only: the agent can still read the record with `repl_history`. [How pi-repl works](docs/details.md#what-the-agent-is-told) gives the limits and timing.
 
 ## The shared record
 
@@ -145,7 +145,7 @@ Set these in Pi's environment before starting it.
 | Variable | Values | Effect |
 |----------|--------|--------|
 | `PI_REPL_PANE_ACTIVITY` | `on` (default), `send`, `off` | Give the agent pane text it hasn't seen at run starts and with sends, with sends only, or never |
-| `PI_REPL_RECORD_ACTIVITY` | `on`, `send`, `off` | The same for other clients' record entries; follows `PI_REPL_PANE_ACTIVITY` when unset |
+| `PI_REPL_RECORD_ACTIVITY` | `on`, `send`, `off` | The same for other clients' record entries, which `repl_status` results carry too, so `send` keeps them to sends and status checks; follows `PI_REPL_PANE_ACTIVITY` when unset |
 | `PI_REPL_ECHO_MODE` | `summary` (default), `full`, `off` | The pane display at startup |
 | `PI_REPL_PYTHON` | a command | Start Python with this command, such as `.venv/bin/python` or `uv run python`, in place of `python` (or `python3` where there's no `python`); IPython starts as the command with `-m IPython` |
 | `PI_REPL_JULIA` | a command | Start Julia with this command, such as `julia --project=@.`, in place of `julia` |

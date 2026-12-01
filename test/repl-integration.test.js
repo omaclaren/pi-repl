@@ -1,7 +1,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -219,6 +219,7 @@ async function fixture(t, { index = 0, runtime = "python", controlName, startWit
 		});
 		return {
 			send: (code, options = {}) => otherTools.get("repl_send").execute(randomUUID(), { code, target, ...options }, undefined, undefined, ctx),
+			start: (startRuntime) => otherTools.get("repl_start").execute(randomUUID(), { runtime: startRuntime }, undefined, undefined, ctx),
 			fire: (event, payload = {}) => fireHandlers(otherHandlers, event, payload),
 		};
 	}
@@ -3017,7 +3018,7 @@ test("an agent is told of other clients' record entries with its sends, once, an
 	await assert.rejects(f.tools.get("repl_history").execute(randomUUID(), { runtime: "python", before: ownId, after: ownId }, undefined, undefined, f.ctx), /one of entryId, before and after/);
 	assert.match(resultText(await f.tools.get("repl_history").execute(randomUUID(), { runtime: "julia" }, undefined, undefined, f.ctx)), /^pi-repl-julia isn't running, or has no shared record yet\.$/);
 	// What goes to the agent is said where the person looks, and in the agent's guidelines.
-	assert.match((await f.status()).content[0].text, /\nOther clients' entries in the shared record, with their code, output, notes and names, go to the agent and its model provider when a run starts and with its sends; PI_REPL_RECORD_ACTIVITY=send keeps them to sends, and =off stops them\./);
+	assert.match((await f.status()).content[0].text, /\nOther clients' entries in the shared record, with their code, output, notes and names, go to the agent and its model provider when a run starts and with its sends and status checks; PI_REPL_RECORD_ACTIVITY=send keeps them to sends and status checks, and =off stops them\./);
 	assert.ok(f.tools.get("repl_send").promptGuidelines.some((line) => /^Run starts and results also tell you of other clients' new or changed entries .*'captured' means/.test(line)));
 });
 
@@ -3033,7 +3034,8 @@ test("at a run's start the record report comes before the pane text, within its 
 	const [record, pane] = await runStart();
 	assert.equal(record.customType, "pi-repl-record-activity");
 	assert.equal(record.display, true);
-	assert.match(record.content, /\n\npi-repl-python \(Python\/IPython\), recent entries:\n\n\[entry pi-repl:tool:[^\]]*\]\n```python\nd5_run = 1\n```$/);
+	// The repl_status call that read the record ID above showed it the record, empty then.
+	assert.match(record.content, /\n\npi-repl-python \(Python\/IPython\), since this conversation was last shown it:\n\n\[entry pi-repl:tool:[^\]]*\]\n```python\nd5_run = 1\n```$/);
 	assert.equal(pane.customType, "pi-repl-pane-activity");
 	assert.ok(record.content.length + pane.content.length <= 6_000);
 	// Folded, it's one line.
@@ -3210,4 +3212,161 @@ test("a host without Pi's events marks what it reports when the result returns, 
 	assert.doesNotMatch(heavy, /REPL response truncated/);
 	assert.match(heavy, /#\n… \d+ lines cut here …\n#[\s\S]*d5_head = 1\n```[\s\S]*```python\nd5_tail = 2\n```/);
 	assert.ok(!told(resultText(await f.send("print(6)"))));
+});
+
+// repl_status, called directly with a signal of the test's choosing.
+const statusWith = (f, params, signal) => f.tools.get("repl_status").execute(randomUUID(), params, signal, undefined, f.ctx);
+const CHECK_FIRST = /^If your answer or next cell depends on live REPL state from an earlier turn, check repl_status for that runtime first/;
+
+test("repl_status tells an MCP host's agent of other clients' new entries, before the status, once; only for the session asked about, or for the overview, those it has used", { timeout: 90000 }, async (t) => {
+	recordActivity(t);
+	const f = await fixture(t, { startWithTool: true, withoutEvents: true });
+	if (!f) return;
+	// Runs don't start with a report here, so the agent is asked to check first.
+	assert.ok(f.tools.get("repl_status").promptGuidelines.some((line) => CHECK_FIRST.test(line)));
+	const other = await f.otherAgent();
+	await other.send("d5_status = 1");
+	const first = resultText(await f.status());
+	assert.ok(told(first), first);
+	assert.match(first, /\n\npi-repl-python \(Python\/IPython\), recent entries:\n\n\[entry pi-repl:tool:[^\]]*\]\n```python\nd5_status = 1\n```\n\n[^\n]*REPL session is running\.\n/);
+	// Told once: neither the next status nor the next send repeats it.
+	assert.ok(!told(resultText(await f.status())));
+	assert.ok(!told(resultText(await f.send("print(1)"))));
+	// Another runtime's status neither tells this session's entries nor counts them as told.
+	await other.send("d5_later = 2");
+	assert.ok(!told(resultText(await f.status({ target: "julia" }))));
+	// The overview tells of the sessions this agent has used.
+	assert.match(resultText(await f.status({ target: undefined })), /^Recorded REPL activity[\s\S]*```python\nd5_later = 2\n```\n\n[^\n]*REPL session is running\./);
+	// A cancelled call's report isn't counted as told, so the next one tells it again.
+	await other.send("d5_cancelled = 3");
+	const controller = new AbortController();
+	controller.abort();
+	assert.match(resultText(await statusWith(f, { target: "python" }, controller.signal)), /```python\nd5_cancelled = 3\n```/);
+	assert.match(resultText(await f.status()), /```python\nd5_cancelled = 3\n```/, "told again");
+	assert.ok(!told(resultText(await f.status())), "and then not again");
+	// LFortran's status looks only at LFortran's session, which isn't running here.
+	await other.send("d5_lfortran = 4");
+	assert.ok(!told(resultText(await f.status({ target: "lfortran" }))));
+	assert.match(resultText(await f.status()), /```python\nd5_lfortran = 4\n```/);
+	// A session restarted between the status and its report: the replacement's entries aren't reported
+	// under the old session's status, nor marked, and the result says so (Astra's review, 1).
+	let restart = true;
+	f.onExec(async (command, args) => {
+		if (!restart || !readsRecord(command, args)) return undefined;
+		restart = false;
+		await f.tmux("kill-session", "-t", "pi-repl-python");
+		assert.equal((await f.start()).details.created, true);
+		await other.send("d5_replacement = 6");
+		return undefined;
+	});
+	const raced = resultText(await f.status());
+	f.onExec(undefined);
+	assert.ok(!restart, "the session was replaced while the record was read");
+	assert.doesNotMatch(raced, /d5_replacement/);
+	assert.match(raced, /^pi-repl-python restarted, or had its record replaced, while this status was read, so its new record entries aren't shown here; check repl_status again\.\n\n[^\n]*REPL session is running\./);
+	assert.match(resultText(await f.status()), /This session restarted; its earlier run's entries aren't shown\.[\s\S]*```python\nd5_replacement = 6\n```/);
+	// PI_REPL_RECORD_ACTIVITY=off reports nothing.
+	process.env.PI_REPL_RECORD_ACTIVITY = "off";
+	await other.send("d5_off = 5");
+	assert.ok(!told(resultText(await f.status())));
+});
+
+test("a send whose result can't be put together holds nothing back from the next status", { timeout: 90000 }, async (t) => {
+	// Astra's recheck: a failed send's report, never returned, mustn't keep its entries from a later status.
+	recordActivity(t);
+	// This test's own TMPDIR, made read-only for one send, so only its long result's file fails.
+	const ours = mkdtempSync(join(root, "spool-root-"));
+	process.env.TMPDIR = ours;
+	t.after(() => { chmodSync(ours, 0o700); process.env.TMPDIR = root; });
+	const f = await fixture(t, { startWithTool: true, withoutEvents: true });
+	if (!f) return;
+	const other = await f.otherAgent();
+	await other.send("d5_spool = 1");
+	chmodSync(ours, 0o500);
+	try {
+		await assert.rejects(f.send("print('\\n'.join(str(i) for i in range(3000)))"), /EACCES|permission denied/i);
+	} finally {
+		chmodSync(ours, 0o700);
+	}
+	const status = resultText(await f.status());
+	assert.match(status, /^Recorded REPL activity[\s\S]*```python\nd5_spool = 1\n```/);
+	assert.doesNotMatch(resultText(await f.status()), /d5_spool/, "and then not again");
+});
+
+test("in Pi, repl_status's report counts once the model is given it; only where runs don't start with a report is the agent asked to check first", { timeout: 90000 }, async (t) => {
+	recordActivity(t);
+	const f = await fixture(t, { startWithTool: true });
+	if (!f) return;
+	assert.ok(!f.tools.get("repl_status").promptGuidelines.some((line) => CHECK_FIRST.test(line)), "run starts tell it");
+	const other = await f.otherAgent();
+	await other.send("d5_pi_status = 1");
+	const status = resultText(await f.status());
+	assert.match(status, /^Recorded REPL activity[\s\S]*```python\nd5_pi_status = 1\n```/);
+	// Held for that result until the model is given it, so a send meanwhile doesn't repeat it.
+	const meanwhile = resultText(await f.send("print(1)"));
+	assert.ok(!told(meanwhile), meanwhile);
+	await given(f, status, meanwhile);
+	assert.ok(!told(await sendGiven(f, "print(2)")));
+	// A status result the model wasn't given is offered again after that look.
+	await other.send("d5_dropped = 2");
+	assert.match(resultText(await f.status()), /d5_dropped = 2/);
+	await given(f, "a request without it");
+	assert.match(await sendGiven(f, "print(3)"), /```python\nd5_dropped = 2\n```/);
+	// A cancelled status doesn't reach the model, so it holds nothing back from the next run's start (Astra's review, 2).
+	await other.send("d5_cancelled = 3");
+	const controller = new AbortController();
+	controller.abort();
+	assert.match(resultText(await statusWith(f, { target: "python" }, controller.signal)), /```python\nd5_cancelled = 3\n```/);
+	const runStart = (await f.fire("before_agent_start", { prompt: "next" })).filter(Boolean).map((result) => result.message);
+	const record = runStart.find((message) => message.customType === "pi-repl-record-activity");
+	assert.match(record?.content ?? "", /```python\nd5_cancelled = 3\n```/);
+	await f.fire("agent_start");
+	await given(f, ...runStart.map((message) => message.content));
+	// With PI_REPL_RECORD_ACTIVITY=send, runs don't start with a report, so the agent is asked to check first.
+	const guidelines = async (mode) => {
+		process.env.PI_REPL_RECORD_ACTIVITY = mode;
+		const tools = new Map();
+		(await import(`../index.ts?fixture=${randomUUID()}`)).default({ ...f.pi, registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {}, on() {}, events: undefined });
+		return tools.get("repl_status").promptGuidelines;
+	};
+	assert.ok((await guidelines("send")).some((line) => CHECK_FIRST.test(line)));
+	assert.ok(!(await guidelines("off")).some((line) => CHECK_FIRST.test(line)));
+});
+
+test("repl_status for one runtime doesn't tell another's entries, and asking about a session doesn't make it one this agent has used", {
+	timeout: 120000, skip: !(optionalRuntimes.has("all") || optionalRuntimes.has("julia")),
+}, async (t) => {
+	recordActivity(t);
+	const f = await fixture(t, { startWithTool: true, withoutEvents: true });
+	if (!f) return;
+	// juliaup's selected binary, resolved before HOME is isolated, as a Julia fixture does, so
+	// juliaup doesn't set up a new installation in the test's home; PI_REPL_JULIA runs it.
+	const juliaup = binary("julia");
+	if (!juliaup) { t.skip("julia is not installed"); return; }
+	const resolved = spawnSync(juliaup, ["--startup-file=no", "--history-file=no", "-e", "print(joinpath(Sys.BINDIR, Base.julia_exename()))"], { encoding: "utf8", timeout: 15000 });
+	assert.equal(resolved.status, 0, resolved.stderr);
+	process.env.PI_REPL_JULIA = `${quote(resolved.stdout.trim())} --startup-file=no --history-file=no -i`;
+	t.after(() => { delete process.env.PI_REPL_JULIA; });
+	const other = await f.otherAgent();
+	const started = await other.start("julia");
+	assert.equal(started.details.ready, true, resultText(started));
+	await other.send("jl_a = 1", { target: "julia" });
+	// Report entries are fenced; the status's own pane preview isn't.
+	const julia = (name) => new RegExp("```julia\\n" + name + " = \\d\\n```");
+	// The overview doesn't take up a session this agent hasn't used.
+	assert.doesNotMatch(resultText(await f.status({ target: undefined })), julia("jl_a"));
+	// Asked about, it tells that session's recent entries.
+	assert.match(resultText(await f.status({ target: "julia" })), /pi-repl-julia \(Julia\), recent entries:[\s\S]*```julia\njl_a = 1\n```/);
+	// But that doesn't make it one this agent has used: its sends and overviews still leave it out.
+	await other.send("jl_b = 2", { target: "julia" });
+	assert.doesNotMatch(resultText(await f.send("print(1)")), julia("jl_b"));
+	assert.doesNotMatch(resultText(await f.status({ target: undefined })), julia("jl_b"));
+	// Python's status tells Python's entries, not Julia's; Julia's then tells what's new since it was last shown.
+	await other.send("d5_py = 3");
+	const python = resultText(await f.status({ target: "python" }));
+	assert.match(python, /```python\nd5_py = 3\n```/);
+	assert.doesNotMatch(python, julia("jl_b"));
+	const again = resultText(await f.status({ target: "julia" }));
+	assert.match(again, /pi-repl-julia \(Julia\), since this conversation was last shown it:\n\n\[entry [^\]]*\]\n```julia\njl_b = 2\n```/);
+	assert.doesNotMatch(again, /```julia\njl_a = 1\n```/);
 });
