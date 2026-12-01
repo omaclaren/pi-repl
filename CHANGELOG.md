@@ -4,6 +4,8 @@ All notable changes to `pi-repl` are documented here.
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-02
+
 ### Added
 - `repl_status` results tell the agent of other clients' new record entries, as `repl_send` results do: for the session asked about, or for the overview, the sessions the agent has started or sent to. The report comes before the status, within 8,000 characters, and counts as told in the same way, so the next send doesn't repeat it. Asking about a session doesn't add it to those the agent has used.
 - Where runs don't start with a report (agent-repl's MCP server, or `PI_REPL_RECORD_ACTIVITY=send`), `repl_status`'s guidelines ask the agent to check it for a runtime before an answer or cell that depends on that session's state from an earlier turn. Otherwise, a cell sent from a terminal between turns would reach the agent only with its next result, after its next cell had run.
