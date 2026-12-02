@@ -4,6 +4,8 @@ All notable changes to `pi-repl` are documented here.
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-12-02
+
 ### Added
 - An experimental Lean runtime, `lean`: a shared Lean session in a Lean project, for `#check`, `#eval`, `example … := by …` attempts with the goal at each `sorry`, and small lemmas, with the project's imports, such as Mathlib, loaded once and kept. pi-repl's helper runs [leanprover-community/repl](https://github.com/leanprover-community/repl), built for the project's Lean version (`PI_REPL_LEAN_REPL`, or one on the project's Lake `PATH`), as its child, and its one window shows each cell and its result. Cells run one at a time, each from the last cell Lean reported no error for: a cell with an error keeps nothing, so it can be fixed and sent again under its names. The start installs, fetches and builds nothing: it runs the project's installed toolchain's own Lake, not elan's, and only once the project's dependencies are checked out. It checks that the imports (`PI_REPL_LEAN_IMPORTS`, or Mathlib for a project that requires it) loaded, and fails with Lean's own error if they didn't; the session takes no cells until then. Every cell is recorded; a start, send or stop from another project is refused; attaching is view only. `/repl lean`, `/repl send lean`, `/repl status|attach|export|stop lean`, and `repl_start`, `repl_send`, `repl_status` and `repl_history` with `lean`. See [Lean sessions](docs/runtimes.md#lean-sessions-experimental). Tested with Lean `v4.37.0-rc1` and Mathlib's `master` on ARM64 macOS.
 
