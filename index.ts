@@ -64,13 +64,15 @@ import {
 	resetReplActivityState,
 } from "./shared/repl-record-activity.js";
 import { stopVerifiedReplSession } from "./shared/repl-session-stop.js";
-import { JUPYTER_OPTIONS, LFORTRAN_SESSION_NAME } from "./shared/repl-jupyter-session.js";
+import { JUPYTER_OPTIONS, LFORTRAN_SESSION_NAME, runCommand } from "./shared/repl-jupyter-session.js";
 import { mStringLiteral, buildMLanguageControlSource, buildMLanguageDriverSource } from "./shared/repl-m-language.js";
 import { buildGnuplotSubmissionLine, buildGnuplotGuardSource, buildGnuplotDriverSource } from "./shared/repl-gnuplot.js";
 import { cppInclude, buildCppDriverSource, buildCppRequest, createCppControlCleanup, prepareCppSubmission, readCppCompletion } from "./shared/repl-cpp.js";
 import { RUST_CONFIG_OPTION, RUST_PROMPT, RUST_SEND_PATH, createRustLaunch, isRustPromptRow, prepareRustCell, removeRustConfigDir, rowsFromRustEcho, rustCellMarker, rustCellOutput, rustCellProgress, rustPasteState, rustWatchStep, sttyReadArgs, sttyShowsRawMode } from "./shared/repl-rust.js";
 import { GNUPLOT_OWNER_ENV, GNUPLOT_OWNER_OPTION } from "./shared/repl-gnuplot-processes.js";
 import { LFORTRAN_GUIDELINES, answerLfortranInput, exportLfortranRecord, lfortranStatus, sendLfortranCode, startLfortranRuntime, stopLfortranSession } from "./shared/repl-lfortran.js";
+import { LEAN_GUIDELINES, exportLeanRecord, leanStatus, sendLeanCode, startLeanRuntime, stopLeanSession } from "./shared/repl-lean.js";
+import { LEAN_ATTACH, LEAN_SESSION_NAME } from "./shared/repl-lean-session.js";
 import { clearPersonName, formatPersonNameStatus, personRequestId, resolvePersonName, savePersonName } from "./shared/repl-person.js";
 
 // For a host's own person commands, such as agent-repl's `name`, `send` and `env`.
@@ -92,6 +94,8 @@ const DEFAULT_RUST_SESSION = "pi-repl-rust";
 const DEFAULT_CAPTURE_LINES = 20;
 const DEFAULT_STARTUP_WAIT_MS = 20_000;
 const MAX_STARTUP_WAIT_MS = 120_000;
+// Loading Mathlib takes most of a minute the first time.
+const LEAN_STARTUP_WAIT_MS = 120_000;
 const DEFAULT_STARTUP_POLL_MS = 250;
 const DEFAULT_REPL_SEND_TIMEOUT_MS = 20_000;
 const MAX_REPL_SEND_TIMEOUT_MS = 120_000;
@@ -263,6 +267,7 @@ type ReplCommand =
 	| { action: "export"; runtime?: ManagedRuntime }
 	| { action: "start"; runtime: SupportedRuntime; name?: string }
 	| { action: "lfortran"; command: "start" | "status" | "stop" | "attach" | "export" }
+	| { action: "lean"; command: "start" | "status" | "stop" | "attach" | "export" }
 	| { action: "input"; token?: string; text: string }
 	| { action: "send"; target?: string; code: string }
 	| { action: "error"; message: string };
@@ -331,10 +336,10 @@ type ReplSendDetails = {
 };
 
 const REPL_SEND_PARAMS = Type.Object({
-	code: Type.String({ description: "Python, IPython, Julia, R, GHCi, Clojure, Ruby, Java, Octave, MATLAB, gnuplot, C++, Rust or Fortran (LFortran) code to execute in the shared REPL session." }),
+	code: Type.String({ description: "Python, IPython, Julia, R, GHCi, Clojure, Ruby, Java, Octave, MATLAB, gnuplot, C++, Rust, Fortran (LFortran) or Lean code to execute in the shared REPL session." }),
 	target: Type.Optional(
 		Type.String({
-			description: "Optional target REPL: python, julia, r, ghci, clojure, ruby, java, octave, matlab, gnuplot, cpp, rust, or lfortran. If omitted, repl_send uses the shared Python/IPython session.",
+			description: "Optional target REPL: python, julia, r, ghci, clojure, ruby, java, octave, matlab, gnuplot, cpp, rust, lfortran, or lean. If omitted, repl_send uses the shared Python/IPython session.",
 		}),
 	),
 	timeoutMs: Type.Optional(
@@ -365,14 +370,14 @@ function getToolSubmissionLabel(): string {
 }
 
 const REPL_START_RUNTIMES = ["python", "ipython", "julia", "r", "ghci", "clojure", "ruby", "java", "octave", "matlab", "gnuplot", "cpp", "rust"] as const;
-// LFortran's shared session runs through its own helper, not by pasting into a pane, so it isn't one of REPL_START_RUNTIMES.
-const REPL_START_TOOL_RUNTIMES = [...REPL_START_RUNTIMES, "lfortran"] as const;
+// LFortran's and Lean's shared sessions run through helpers of their own, not by pasting into a pane, so they aren't REPL_START_RUNTIMES.
+const REPL_START_TOOL_RUNTIMES = [...REPL_START_RUNTIMES, "lfortran", "lean"] as const;
 const REPL_START_PARAMS = Type.Object({
 	runtime: StringEnum(REPL_START_TOOL_RUNTIMES, {
 		description: "Runtime to start explicitly. Python and IPython share one session; an existing session is reused without switching its interpreter.",
 	}),
 	timeoutMs: Type.Optional(Type.Number({
-		description: "How long to wait for a normal prompt in milliseconds (default 20000). Timeout leaves the session running and reports ready=false.",
+		description: "How long to wait for a normal prompt in milliseconds (default 20000; for lean, 120000, since loading Mathlib takes most of a minute). Timeout leaves the session running and reports ready=false.",
 		minimum: 1000,
 		maximum: MAX_STARTUP_WAIT_MS,
 	})),
@@ -381,12 +386,12 @@ const REPL_START_PARAMS = Type.Object({
 const REPL_STATUS_PARAMS = Type.Object({
 	target: Type.Optional(
 		Type.String({
-			description: "Optional session target: python, julia, r, ghci, ruby, java, clojure, octave, matlab, gnuplot, cpp, rust, or lfortran. If omitted, report all shared REPL sessions.",
+			description: "Optional session target: python, julia, r, ghci, ruby, java, clojure, octave, matlab, gnuplot, cpp, rust, lfortran, or lean. If omitted, report all shared REPL sessions.",
 		}),
 	),
 	execution: Type.Optional(
 		Type.String({
-			description: "LFortran only: an execution ID, or a submission ID, from an earlier result; reports that cell exactly.",
+			description: "LFortran and Lean only, with their target: an execution ID, or a submission ID, from an earlier result; reports that cell exactly.",
 		}),
 	),
 });
@@ -504,6 +509,7 @@ function formatUsage(): string {
 		"  /repl cpp",
 		"  /repl rust",
 		"  /repl lfortran",
+		"  /repl lean",
 		"  /repl input <text>",
 		"  /repl send [runtime], with the code on the lines below it",
 		"  /repl echo [off|summary|full]",
@@ -514,6 +520,7 @@ function formatUsage(): string {
 		"  /repl export [python|julia|r|ghci|clojure|ruby|java|octave|matlab|gnuplot|cpp|rust]",
 		"  /repl stop [python|julia|r|ghci|clojure|ruby|java|octave|matlab|gnuplot|cpp|rust]",
 		"  /repl status lfortran, /repl attach lfortran, /repl export lfortran, /repl stop lfortran",
+		"  /repl status lean, /repl attach lean, /repl export lean, /repl stop lean",
 		"",
 		"Supported runtimes right now: python, ipython, julia, r, ghci, clojure, ruby, java, octave, matlab, gnuplot, cpp, rust",
 		"For R, both /repl R and /repl r work. The same applies to /lab, /repl status, /repl attach, /repl export, and /repl stop.",
@@ -533,6 +540,7 @@ function formatUsage(): string {
 		"  - /repl cpp starts an experimental Cling-based C++ REPL; send C++ prompt groups, not dot commands",
 		"  - /repl rust starts an experimental Rust REPL (evcxr); pi-repl pastes each cell at evcxr's prompt, and sends only when it is waiting with nothing typed",
 		"  - /repl lfortran starts LFortran's shared session (experimental; needs LFortran main): LFortran's own prompt in the first window, and pi-repl's helper for the kernel in the second",
+		"  - /repl lean starts Lean's shared session for the Lean project you're in (experimental; needs a built leanprover-community/repl): pi-repl's helper runs the REPL, and its window shows each cell; send with /repl send lean",
 		"  - /repl input <text> answers the READ an LFortran cell waits on with the text as given; the READ's token may come before the text",
 		"  - /repl send [runtime] sends the code on the lines below it to that running session (Python by default), as repl_send does; its result goes into the conversation, where the agent sees it too. Shift+Enter starts a new line",
 		"  - /repl status, /repl attach, /repl export, and /repl stop can target any managed runtime",
@@ -583,7 +591,7 @@ function parseReplCommand(args: string): ReplCommand {
 		const match = /^\s*send(?:[ \t]+(\S+))?[ \t]*(?:\r?\n([\s\S]*))?$/i.exec(args);
 		if (!match) return { action: "error", message: usage };
 		const target = match[1];
-		if (target && target.toLowerCase() !== "lfortran") {
+		if (target && target.toLowerCase() !== "lfortran" && target.toLowerCase() !== "lean") {
 			try {
 				normalizeReplSendTarget(target);
 			} catch {
@@ -598,6 +606,10 @@ function parseReplCommand(args: string): ReplCommand {
 	if (firstLower === "lfortran" && rest.length === 0) return { action: "lfortran", command: "start" };
 	if ((firstLower === "status" || firstLower === "stop" || firstLower === "attach" || firstLower === "export") && rest.length === 1 && rest[0].toLowerCase() === "lfortran") {
 		return { action: "lfortran", command: firstLower };
+	}
+	if (firstLower === "lean" && rest.length === 0) return { action: "lean", command: "start" };
+	if ((firstLower === "status" || firstLower === "stop" || firstLower === "attach" || firstLower === "export") && rest.length === 1 && rest[0].toLowerCase() === "lean") {
+		return { action: "lean", command: firstLower };
 	}
 
 	if (firstLower === "name") {
@@ -1079,6 +1091,11 @@ function lfortranStatusSessions(details: { running?: boolean; recordId?: string 
 	return details.running && typeof details.recordId === "string" ? [{ sessionName: LFORTRAN_SESSION_NAME, recordId: details.recordId }] : [];
 }
 
+// Lean's status names its session by its record too.
+function leanStatusSessions(details: { running?: boolean; recordId?: string | null }): StatusSession[] {
+	return details.running && typeof details.recordId === "string" ? [{ sessionName: LEAN_SESSION_NAME, recordId: details.recordId }] : [];
+}
+
 /** Whether a session read for a report is the one its status found; one that couldn't be read is reported as such. */
 function sameStatusSession(expected: StatusSession, observed: RecordObservation): boolean {
 	if (!observed.ok) return true;
@@ -1102,12 +1119,22 @@ async function inspectReplStatus(pi: ExtensionAPI, params: { target?: string; ex
 		const status = await lfortranStatus({ tmux: lfortranTmux(pi, ctx.cwd), execution: execution || undefined });
 		return { text: status.text, details: { lfortran: status.details }, sessions: execution ? [] : lfortranStatusSessions(status.details) };
 	}
-	if (execution) throw new Error("repl_status's execution parameter is for LFortran cells: use it with target='lfortran'.");
-	// LFortran's session isn't one of the pane sessions; the overview shows it after them, and is bounded with it.
+	if (targetRaw === "lean") {
+		const status = await leanStatus({ tmux: lfortranTmux(pi, ctx.cwd), execution: execution || undefined, run: lfortranRun(pi) });
+		return { text: status.text, details: { lean: status.details }, sessions: execution ? [] : leanStatusSessions(status.details) };
+	}
+	if (execution) throw new Error("repl_status's execution parameter is for LFortran and Lean cells: use it with target='lfortran' or target='lean'.");
+	// LFortran's and Lean's sessions aren't pane sessions; the overview shows them after those, and is bounded with them.
 	const lfortran = targetRaw ? null : await lfortranStatus({ tmux: lfortranTmux(pi, ctx.cwd) }).catch(() => null);
+	const lean = targetRaw ? null : await leanStatus({ tmux: lfortranTmux(pi, ctx.cwd), run: lfortranRun(pi) }).catch(() => null);
 	const withLfortran = (text: string, sessionsRunning: boolean) => {
-		if (!lfortran?.details.running) return text;
-		return sessionsRunning ? `${text}\n\nLFortran session:\n${lfortran.text}` : lfortran.text;
+		const helpers = [
+			...(lfortran?.details.running ? [{ title: "LFortran session", text: lfortran.text }] : []),
+			...(lean?.details.running ? [{ title: "Lean session", text: lean.text }] : []),
+		];
+		if (!helpers.length) return text;
+		const shown = helpers.map((helper) => `${helper.title}:\n${helper.text}`);
+		return sessionsRunning ? [text, ...shown].join("\n\n") : helpers.length === 1 ? helpers[0].text : shown.join("\n\n");
 	};
 	if (targetRaw) {
 		if (targetRaw === "julia") target = "julia";
@@ -1133,9 +1160,9 @@ async function inspectReplStatus(pi: ExtensionAPI, params: { target?: string; ex
 		return { text: `${getSessionDisplayName(target, sessionInfo)} REPL session is running.\n\n${await formatSessionStatus(pi, sessionInfo, ctx.cwd)}`, details, sessions: [statusSession(sessionInfo)] };
 	}
 
-	const lfortranDetails = lfortran?.details.running ? { lfortran: lfortran.details } : {};
+	const lfortranDetails = { ...(lfortran?.details.running ? { lfortran: lfortran.details } : {}), ...(lean?.details.running ? { lean: lean.details } : {}) };
 	// The overview tells of the sessions this agent has used, as it found them.
-	const overview = [...sessions.map((session) => statusSession(session.info)), ...(lfortran ? lfortranStatusSessions(lfortran.details) : [])];
+	const overview = [...sessions.map((session) => statusSession(session.info)), ...(lfortran ? lfortranStatusSessions(lfortran.details) : []), ...(lean ? leanStatusSessions(lean.details) : [])];
 	if (sessions.length === 0) {
 		return { text: withLfortran("No shared REPL sessions are running.", false), details: { ...details, ...lfortranDetails }, sessions: overview, usedOnly: true };
 	}
@@ -1214,6 +1241,7 @@ type RecordObservation =
 
 function recordRuntimeLabel(runtime: string): string {
 	if (runtime === "lfortran") return "LFortran";
+	if (runtime === "lean") return "Lean";
 	if (runtime === "python" || runtime === "ipython") return getSessionDisplayName("python");
 	return isSessionTargetRuntime(runtime) ? getSessionDisplayName(toSessionSelector(runtime)) : "unknown runtime";
 }
@@ -1381,6 +1409,17 @@ async function recordActivityForLfortran(pi: ExtensionAPI, cwd: string, key: str
 		sessionName: LFORTRAN_SESSION_NAME, id: entryId, final: LFORTRAN_SETTLED.has(String(details.state)), shown: ["sent"],
 		...(at >= 0 ? { text: resultText.slice(0, at + `Execution: ${executionId}`.length) } : {}),
 	});
+}
+
+/**
+ * The report for a Lean result, from repl_send. The cell is this agent's own, known by its entry's ID,
+ * which the result names ("Recorded as entry …"); a session without a record gives it none. The helper
+ * writes its entry from its own process.
+ */
+async function recordActivityForLean(pi: ExtensionAPI, cwd: string, key: string, entryId: string | undefined, details: { state?: unknown }): Promise<string> {
+	if (recordActivityMode() === "off") return "";
+	noteRecordSessionUsed(pi, LEAN_SESSION_NAME);
+	return recordActivityForResult(pi, cwd, key, entryId ? { sessionName: LEAN_SESSION_NAME, id: entryId, final: details.state !== "running", shown: ["sent"] } : undefined);
 }
 
 /** A person's own send in Pi's conversation (/repl send), told by the message that posted its result. */
@@ -3956,6 +3995,33 @@ export async function sendLfortranForHost(pi: ExtensionAPI, ctx: ExtensionContex
 	};
 }
 
+/** A person's Lean cell, recorded under the caller's request ID and label, as /repl send sends it, from the Lean project `ctx.cwd` is in. */
+function sendLeanAsPerson(pi: ExtensionAPI, ctx: ExtensionContext, code: string, record: { requestId: string; label: string }) {
+	return sendLeanCode({
+		tmux: lfortranTmux(pi, ctx.cwd), cwd: ctx.cwd, code, timeoutMs: clampReplSendTimeout(undefined), ownerKey: lfortranOwnerKey(ctx),
+		mode: "raw", requestId: record.requestId, label: record.label,
+	});
+}
+
+/** A person's Lean cell for a host that prints the result, such as agent-repl's `send lean`. */
+export async function sendLeanForHost(pi: ExtensionAPI, ctx: ExtensionContext, options: { code: string; requestId: string; label: string }): Promise<{ text: string }> {
+	const result = await sendLeanAsPerson(pi, ctx, options.code, options);
+	return { text: formatReplCommandContent(`/repl send to ${LEAN_SESSION_NAME}`, boundToolText(result.text).text) };
+}
+
+type LeanCommandResult = { text: string; output: string; details: { state?: string; kept?: boolean | null; recordEntryId?: string } };
+
+/** A Lean result for the person: whether Lean kept the cell, without the IDs the agent uses. */
+function leanCommandView(title: string, result: LeanCommandResult, code?: string): ReplCommandView {
+	const { state, kept } = result.details;
+	const [said, tone]: [string, ReplCommandView["tone"]] =
+		state === "completed" && kept ? ["kept", "success"]
+		: state === "completed" ? ["Lean reported an error, so nothing was kept", "error"]
+		: state === "running" ? ["still running; it goes on, and /repl status lean shows it", "warning"]
+		: [result.text.split("\n")[0], "warning"];
+	return replCommandView({ title, status: said, tone, code, notes: [] }, result.output);
+}
+
 /**
  * /repl send: the person's own code, sent to the running session as repl_send
  * sends the agent's (none is started). The result goes into the conversation.
@@ -3970,6 +4036,14 @@ async function sendReplCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, t
 			const entryId = `pi-repl:${recordEntryKey(requestId)}`;
 			noteLfortranCell(pi, entryId, result.details);
 			noteOwnRecordEntry(pi, { sessionName: LFORTRAN_SESSION_NAME, id: entryId, final: LFORTRAN_SETTLED.has(String(result.details.state)) }, posted);
+			return;
+		}
+		if (target?.toLowerCase() === "lean") {
+			const requestId = personRequestId("pi", "send");
+			const result = await sendLeanAsPerson(pi, ctx, code, { requestId, label: personSending(ctx).name });
+			const posted = postReplCommandResult(pi, ctx, `/repl send to ${LEAN_SESSION_NAME}`, boundToolText(result.text).text, leanCommandView(`/repl send · ${LEAN_SESSION_NAME}`, result, code));
+			// Posted into the conversation, it counts as told to Pi's agent.
+			if (result.details.recordEntryId) noteOwnRecordEntry(pi, { sessionName: LEAN_SESSION_NAME, id: result.details.recordEntryId, final: result.details.state !== "running" }, posted);
 			return;
 		}
 		const person = personSending(ctx);
@@ -4746,7 +4820,9 @@ function lfortranTmux(pi: ExtensionAPI, cwd: string) {
 
 // The preflight's commands, through Pi's exec as other lookups are.
 function lfortranRun(pi: ExtensionAPI) {
-	return async (file: string, args: string[], options: { cwd?: string; timeoutMs?: number } = {}) => {
+	return async (file: string, args: string[], options: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}) => {
+		// pi.exec takes no environment, so a run that sets one, as Lean's checks of Lake and elan do, runs directly.
+		if (options.env) return runCommand(file, args, { cwd: options.cwd, timeoutMs: options.timeoutMs, env: options.env });
 		try {
 			const result = await pi.exec(file, args, { cwd: options.cwd, timeout: options.timeoutMs });
 			return { code: result.code ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
@@ -4802,6 +4878,33 @@ async function handleLfortranCommand(pi: ExtensionAPI, ctx: ExtensionCommandCont
 	}
 }
 
+async function handleLeanCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, command: "start" | "status" | "stop" | "attach" | "export"): Promise<void> {
+	const tmux = lfortranTmux(pi, ctx.cwd);
+	try {
+		if (command === "start") {
+			const result = await startLeanRuntime({ tmux, cwd: ctx.cwd, timeoutMs: LEAN_STARTUP_WAIT_MS, run: lfortranRun(pi) });
+			notify(ctx, result.text, result.details.ready ? "info" : "warning");
+		} else if (command === "status") {
+			notify(ctx, (await leanStatus({ tmux, run: lfortranRun(pi) })).text, "info");
+		} else if (command === "export") {
+			const result = await exportLeanRecord({ tmux, cwd: ctx.cwd });
+			notify(ctx, result.text, result.details.exported ? "info" : "warning");
+		} else if (command === "stop") {
+			const result = await stopLeanSession({ tmux, cwd: ctx.cwd });
+			notify(ctx, result.text, result.details.stopped && (result.details as { verified?: boolean }).verified !== false && !result.details.warnings?.length ? "info" : "warning");
+		} else {
+			notify(ctx, [
+				"To watch the Lean session, open a new terminal window and run:",
+				LEAN_ATTACH,
+				"It's view only (-r): the window shows each cell and its result, and Ctrl-C there would end the session's helper. Send cells with /repl send lean, or agent-repl send lean outside Pi.",
+				...recordActivityNotice(pi),
+			].join("\n"), "info");
+		}
+	} catch (error) {
+		notify(ctx, `${command === "stop" ? "Could not fully stop pi-repl-lean: " : ""}${error instanceof Error ? error.message : String(error)}`, "error");
+	}
+}
+
 async function handleRepl(pi: ExtensionAPI, args: string, ctx: ExtensionCommandContext): Promise<void> {
 	const parsed = parseReplCommand(args);
 
@@ -4842,6 +4945,9 @@ async function handleRepl(pi: ExtensionAPI, args: string, ctx: ExtensionCommandC
 	switch (parsed.action) {
 		case "lfortran":
 			await handleLfortranCommand(pi, ctx, parsed.command);
+			return;
+		case "lean":
+			await handleLeanCommand(pi, ctx, parsed.command);
 			return;
 		case "input":
 			try {
@@ -5085,13 +5191,20 @@ export default function (pi: ExtensionAPI) {
 			"Check repl_start's ready result before repl_send. ready=false means inspect the pane or repl_status first; do not reset, interrupt, or send input to force readiness. A detected prompt is a snapshot, not a reservation against direct terminal input.",
 			"repl_start leaves sessions running after readiness timeout or cancellation. Stopping or restarting remains an explicit user action; repl_send never auto-starts sessions.",
 			"repl_start runtime='lfortran' starts LFortran's shared session (experimental; it needs LFortran main with `lfortran --connect`): the person uses LFortran's own prompt, and repl_send target='lfortran' runs cells through pi-repl's helper.",
+			"repl_start runtime='lean' starts Lean's shared session for the Lean project the working directory is in (experimental; it needs a built leanprover-community/repl): pi-repl's helper runs the REPL with the project's imports, and repl_send target='lean' runs cells through it.",
 		],
 		parameters: REPL_START_PARAMS,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			const timeoutMs = typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
-				? Math.max(1_000, Math.min(MAX_STARTUP_WAIT_MS, Math.round(params.timeoutMs))) : DEFAULT_STARTUP_WAIT_MS;
 			// Pi checks it against the schema's enum; Pi 1.x's StringEnum types it as unknown.
 			const runtime = params.runtime as (typeof REPL_START_TOOL_RUNTIMES)[number];
+			const timeoutMs = typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
+				? Math.max(1_000, Math.min(MAX_STARTUP_WAIT_MS, Math.round(params.timeoutMs))) : runtime === "lean" ? LEAN_STARTUP_WAIT_MS : DEFAULT_STARTUP_WAIT_MS;
+			if (runtime === "lean") {
+				const result = await startLeanRuntime({ tmux: lfortranTmux(pi, ctx.cwd), cwd: ctx.cwd, timeoutMs, signal, run: lfortranRun(pi) });
+				noteRecordSessionUsed(pi, LEAN_SESSION_NAME);
+				const bounded = boundToolText(result.text);
+				return { content: [{ type: "text", text: bounded.text }], details: { ...result.details, ...(bounded.truncation ? { truncation: bounded.truncation } : {}) } };
+			}
 			if (runtime === "lfortran") {
 				const result = await startLfortranRuntime({ tmux: lfortranTmux(pi, ctx.cwd), cwd: ctx.cwd, timeoutMs, signal, run: lfortranRun(pi) });
 				noteRecordSessionUsed(pi, LFORTRAN_SESSION_NAME);
@@ -5120,6 +5233,7 @@ export default function (pi: ExtensionAPI) {
 			"If the user asks specifically about Julia, use target='julia'. If they ask specifically about R, use target='r'. If they ask specifically about GHCi or Haskell, use target='ghci'. If they ask specifically about Clojure, use target='clojure'. If they ask specifically about Ruby or IRB, use target='ruby'. If they ask specifically about Java or jshell, use target='java'. If they ask specifically about Python or IPython, use target='python'.",
 			"If you need context about prior direct REPL interaction, inspect repl_status details and read the session history file listed there.",
 			"For LFortran use target='lfortran': it shows the person's prompt, the helper and kernel, and the latest cell sent through pi-repl. To follow a particular cell, such as one that outlasted repl_send's wait or whose send failed, pass its execution or submission ID as execution.",
+			"For Lean use target='lean': it shows the session's project, imports, whether it's ready, the REPL's memory and the latest cell. To follow a cell that outlasted repl_send's wait, pass its execution ID as execution, with target='lean'.",
 			...statusCheckGuidelines,
 		],
 		parameters: REPL_STATUS_PARAMS,
@@ -5163,6 +5277,7 @@ export default function (pi: ExtensionAPI) {
 			"For gnuplot use repl_send target='gnuplot'. This is its own persistent runtime, not another REPL's plotting backend. Send complete native scripts; use print for console results. Preserve the user's terminal, output, print destination and settings; export figures only when requested. reset and reset session deliberately change state. In a loaded script, exit/quit returns from that script; exit gnuplot ends the process. Avoid pause/input waits unless explicitly wanted.",
 			"Avoid blocking interactive input() prompts or long-running code unless the user explicitly wants that.",
 			...LFORTRAN_GUIDELINES,
+			...LEAN_GUIDELINES,
 			...recordActivityGuidelines,
 		],
 		parameters: REPL_SEND_PARAMS,
@@ -5177,6 +5292,18 @@ export default function (pi: ExtensionAPI) {
 				// The helper writes the cell's entry from its own process, maybe after this result.
 				const key = `tool:${toolCallId}`;
 				const activity = await recordActivityForLfortran(pi, ctx.cwd, key, `pi-repl:${recordEntryKey(requestId)}`, result.details, result.text);
+				const bounded = boundResultWithActivity(pi, key, activity, result.text);
+				finishRecordActivity(pi, key, bounded.text, signal);
+				return { content: [{ type: "text", text: bounded.text }], details: { ...result.details, ...(bounded.truncation ? { truncation: bounded.truncation, fullOutputPath: bounded.fullOutputPath } : {}) } };
+			}
+			if (send.target?.trim().toLowerCase() === "lean") {
+				const requestId = `tool:${toolCallId}`;
+				const result = await sendLeanCode({
+					tmux: lfortranTmux(pi, ctx.cwd), cwd: ctx.cwd, code: send.code, timeoutMs: clampReplSendTimeout(send.timeoutMs), signal,
+					label: getToolSubmissionLabel(), ownerKey: lfortranOwnerKey(ctx), mode: "agent", requestId,
+				});
+				const key = `tool:${toolCallId}`;
+				const activity = await recordActivityForLean(pi, ctx.cwd, key, result.details.recordEntryId, result.details);
 				const bounded = boundResultWithActivity(pi, key, activity, result.text);
 				finishRecordActivity(pi, key, bounded.text, signal);
 				return { content: [{ type: "text", text: bounded.text }], details: { ...result.details, ...(bounded.truncation ? { truncation: bounded.truncation, fullOutputPath: bounded.fullOutputPath } : {}) } };
@@ -5202,7 +5329,7 @@ export default function (pi: ExtensionAPI) {
 			if ([params.entryId, params.before, params.after].filter((value) => value !== undefined).length > 1) {
 				throw new Error("repl_history takes one of entryId, before and after.");
 			}
-			const sessionName = runtime === "lfortran" ? LFORTRAN_SESSION_NAME : getSessionNameForSelector(toSessionSelector(runtime));
+			const sessionName = runtime === "lfortran" ? LFORTRAN_SESSION_NAME : runtime === "lean" ? LEAN_SESSION_NAME : getSessionNameForSelector(toSessionSelector(runtime));
 			const observed = await observeRecordSession(pi, sessionName, ctx.cwd, 3_000);
 			const text = !observed
 				? `${sessionName} isn't running, or has no shared record yet.`

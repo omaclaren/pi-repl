@@ -48,7 +48,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const quote = (value) => `'${String(value).replace(/'/g, `'"'"'`)}'`;
 export const defaultShell = () => process.env.SHELL?.trim() || "/bin/sh";
 
-/** Runs a command; resolves with { code, stdout, stderr }, never rejects. */
+/**
+ * Runs a command; resolves with { code, stdout, stderr }, never rejects.
+ * @param {string} file
+ * @param {string[]} args
+ * @param {{ cwd?: string, timeoutMs?: number, env?: NodeJS.ProcessEnv }} [options]
+ */
 export function runCommand(file, args, { cwd, timeoutMs = 15_000, env } = {}) {
 	return new Promise((resolve) => {
 		execFile(file, args, { cwd, env, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
@@ -203,31 +208,43 @@ export function helperCommand({ shell = defaultShell(), nodePath = process.execP
 	return `${quote(shell)} -i -l -c ${quote(`exec ${quote(nodePath)} ${quote(helperScript)} --dir ${quote(dir)} --lfortran ${quote(lfortran)}`)}`;
 }
 
-const IDENTITY_KEYS = Object.keys(JUPYTER_OPTIONS);
-const IDENTITY_FORMAT = ["#{session_id}", "#{session_created}", ...IDENTITY_KEYS.map((key) => `#{${JUPYTER_OPTIONS[key]}}`)].join("\t");
+/**
+ * What a helper-run session's identity and verified stop depend on, which differ by runtime: its
+ * runtime value, a label for messages, its tmux options, the environment variable that carries
+ * its owner marker, the panes pi-repl pins, and the program its runtime process runs, which the
+ * stop also looks for. LFortran's is the default throughout; Lean's is in repl-lean-session.js.
+ */
+export const LFORTRAN_SESSION_KIND = Object.freeze({
+	runtime: "lfortran", label: "LFortran", options: JUPYTER_OPTIONS, ownerEnv: JUPYTER_OWNER_ENV,
+	panes: ["personPane", "helperPane"], program: (identity) => identity.lfortran,
+});
 
-/** Every session's identity as tmux holds it: its ID, creation time and the options pi-repl set. */
-export async function readSessionIdentities(tmux) {
+const identityKeys = (kind) => Object.keys(kind.options);
+const identityFormat = (kind) => ["#{session_id}", "#{session_created}", ...identityKeys(kind).map((key) => `#{${kind.options[key]}}`)].join("\t");
+
+/** Every session's identity as tmux holds it: its ID, creation time and the options pi-repl set (the kind's). */
+export async function readSessionIdentities(tmux, kind = LFORTRAN_SESSION_KIND) {
+	const keys = identityKeys(kind);
 	// list-sessions, not display-message: given a name that matches nothing, display-message prints empty fields and succeeds.
-	const result = await tmux(["list-sessions", "-F", `#{session_name}\t${IDENTITY_FORMAT}`]);
+	const result = await tmux(["list-sessions", "-F", `#{session_name}\t${identityFormat(kind)}`]);
 	if (result.code !== 0) return [];
 	return result.stdout.split("\n").filter(Boolean).map((line) => {
 		const [sessionName, ...fields] = line.split("\t");
-		if (fields.length !== 2 + IDENTITY_KEYS.length || !SESSION.test(fields[0]) || !/^\d+$/.test(fields[1])) {
+		if (fields.length !== 2 + keys.length || !SESSION.test(fields[0]) || !/^\d+$/.test(fields[1])) {
 			throw new Error(`Could not read the identity of tmux session ${sessionName}.`);
 		}
 		const identity = { sessionName, sessionId: fields[0], createdAt: fields[1] };
-		IDENTITY_KEYS.forEach((key, i) => { identity[key] = fields[2 + i]; });
+		keys.forEach((key, i) => { identity[key] = fields[2 + i]; });
 		return identity;
 	});
 }
 
 /** The session's identity, or null if there is no such session. */
-export async function readSessionIdentity(tmux, sessionName) {
-	return (await readSessionIdentities(tmux)).find((identity) => identity.sessionName === sessionName) ?? null;
+export async function readSessionIdentity(tmux, sessionName, kind = LFORTRAN_SESSION_KIND) {
+	return (await readSessionIdentities(tmux, kind)).find((identity) => identity.sessionName === sessionName) ?? null;
 }
 
-const sameIdentity = (a, b) => Boolean(a && b) && ["sessionId", "createdAt", ...IDENTITY_KEYS].every((key) => a[key] === b[key]);
+const sameIdentity = (a, b, kind = LFORTRAN_SESSION_KIND) => Boolean(a && b) && ["sessionId", "createdAt", ...identityKeys(kind)].every((key) => a[key] === b[key]);
 
 async function setOption(tmux, target, name, value, scope = []) {
 	const result = await tmux(["set-option", "-q", ...scope, "-t", target, name, value]);
@@ -594,12 +611,16 @@ async function programName(pid, list) {
  * authorizes; names, PIDs and times only select what is inspected.
  * `incomplete` is set if there were too many candidates to inspect.
  */
-export async function findMarkedJupyterProcesses(table, { owner, dir, lfortran, uid, since, list = runCommand, readMarkers = readOwnerMarkers, snapshot = readStopProcessTable, retryMs = MARKER_RETRY_MS }) {
-	if (!OWNER.test(owner)) throw new Error("Invalid LFortran session ownership marker.");
+export async function findMarkedJupyterProcesses(table, {
+	owner, dir, lfortran, uid, since, list = runCommand, readMarkers = readOwnerMarkers, snapshot = readStopProcessTable, retryMs = MARKER_RETRY_MS,
+	variable = JUPYTER_OWNER_ENV, label = "LFortran", process: what = "the LFortran kernel",
+}) {
+	if (!OWNER.test(owner)) throw new Error(`Invalid ${label} session ownership marker.`);
 	const candidates = new Set(dir ? pidsFromDir(dir) : []);
+	// `lfortran` is the program whose processes are candidates too, whichever runtime's it is.
 	if (lfortran) {
 		const listing = await list("ps", ["-axo", "pid=,uid=,comm="], { timeoutMs: 3000 });
-		if (listing.code !== 0) throw new Error("Could not list processes to find the LFortran kernel; refusing unverified cleanup.");
+		if (listing.code !== 0) throw new Error(`Could not list processes to find ${what}; refusing unverified cleanup.`);
 		for (const line of listing.stdout.split("\n")) {
 			const match = /^\s*(\d+)\s+(-?\d+)\s+(.+)$/.exec(line);
 			if (match && Number(match[2]) === uid && basename(match[3].trim()) === basename(lfortran)) candidates.add(Number(match[1]));
@@ -615,7 +636,7 @@ export async function findMarkedJupyterProcesses(table, { owner, dir, lfortran, 
 	const incomplete = inspected.length > MAX_MARKER_CANDIDATES;
 	const read = async (pids) => {
 		const rows = [];
-		for (let i = 0; i < pids.length; i += MARKER_BATCH) rows.push(...await readMarkers(pids.slice(i, i + MARKER_BATCH), { variable: JUPYTER_OWNER_ENV, label: "LFortran" }));
+		for (let i = 0; i < pids.length; i += MARKER_BATCH) rows.push(...await readMarkers(pids.slice(i, i + MARKER_BATCH), { variable, label }));
 		return rows;
 	};
 	const rows = new Map((await read(inspected.slice(0, MAX_MARKER_CANDIDATES))).map((row) => [row.pid, row]));
@@ -630,7 +651,7 @@ export async function findMarkedJupyterProcesses(table, { owner, dir, lfortran, 
 		// One that lives may only be starting, as an app launchd has just started can be: it is read again.
 		if (attempt >= MARKER_RETRIES) {
 			const name = await programName(unread[0].pid, list);
-			throw new Error(`Could not inspect LFortran session ownership for PID ${unread[0].pid}${name ? ` (${name})` : ""}, after ${MARKER_RETRIES + 1} tries; refusing unverified cleanup.`);
+			throw new Error(`Could not inspect ${label} session ownership for PID ${unread[0].pid}${name ? ` (${name})` : ""}, after ${MARKER_RETRIES + 1} tries; refusing unverified cleanup.`);
 		}
 		await sleep(retryMs);
 		for (const row of await read(unread.map((row) => row.pid))) rows.set(row.pid, row);
@@ -652,24 +673,27 @@ const formatSafe = (value) => /^[A-Za-z0-9_./%@$-]*$/.test(value);
  * are unchanged, the survivors get SIGTERM and SIGKILL, each revalidated, and
  * once they are gone, DIR's control files are removed if DIR is still this
  * launch's. That ends the session for every client of the kernel, outside
- * tmux too.
+ * tmux too. Given `expected`, an identity the caller read and checked, the
+ * session must still be exactly that one.
  */
 export async function stopVerifiedJupyterSession({
 	tmux, sessionName = LFORTRAN_SESSION_NAME, root = "/tmp", snapshot = readStopProcessTable, signal = (pid, value) => process.kill(pid, value),
 	currentPid = process.pid, uid = process.getuid?.(), graceMs = 500, termMs = 1000, killMs = 2000, findMarked = findMarkedJupyterProcesses,
+	kind = LFORTRAN_SESSION_KIND, processName = "the LFortran kernel", expected,
 }) {
 	if (typeof uid !== "number") throw new Error("Verified REPL shutdown requires a supported local Unix session.");
-	const identities = await readSessionIdentities(tmux);
+	const readIdentities = () => readSessionIdentities(tmux, kind);
+	const identities = await readIdentities();
 	const identity = identities.find((candidate) => candidate.sessionName === sessionName);
-	if (!identity) throw new Error("The selected session ended or changed before shutdown; no processes were signalled.");
-	if (identity.runtime !== "lfortran" || !OWNER.test(identity.owner)) {
-		throw new Error(`${sessionName} has no valid LFortran ownership marker, so it can't be verified; nothing was stopped. Inspect it with tmux.`);
+	if (!identity || (expected && !sameIdentity(expected, identity, kind))) throw new Error("The selected session ended or changed before shutdown; no processes were signalled.");
+	if (identity.runtime !== kind.runtime || !OWNER.test(identity.owner)) {
+		throw new Error(`${sessionName} has no valid ${kind.label} ownership marker, so it can't be verified; nothing was stopped. Inspect it with tmux.`);
 	}
 	const owner = identity.owner;
 	// Another session with this marker would make the marker ambiguous.
 	const guardOwner = (current) => {
 		if (current.some((other) => other.owner === owner && (other.sessionId !== identity.sessionId || other.createdAt !== identity.createdAt))) {
-			throw new Error("The LFortran session's ownership marker is shared with another session; refusing ambiguous cleanup. Nothing was stopped by this check.");
+			throw new Error(`The ${kind.label} session's ownership marker is shared with another session; refusing ambiguous cleanup. Nothing was stopped by this check.`);
 		}
 	};
 	guardOwner(identities);
@@ -677,7 +701,7 @@ export async function stopVerifiedJupyterSession({
 	const dirIdentity = identity.dir ? sessionDirOwnedBy(identity.dir, owner, { root, uid }) : null;
 	const dir = dirIdentity ? identity.dir : null;
 	if (identity.dir && !dir) warnings.push(`The session's directory ${identity.dir} doesn't name this session's launch, or isn't private; it was neither read nor removed.`);
-	const pinned = [identity.personPane, identity.helperPane].filter((pane) => PANE.test(pane));
+	const pinned = kind.panes.map((key) => identity[key]).filter((pane) => PANE.test(pane));
 	const sessionPanes = (panes) => panes.filter((p) => p.sessionId === identity.sessionId);
 	const panes = await readPanes(tmux);
 	const selected = sessionPanes(panes);
@@ -692,11 +716,11 @@ export async function stopVerifiedJupyterSession({
 	const server = table.find((p) => p.pid === original.serverPid);
 	if (!live(server) || server.uid !== uid) throw new Error("Cannot verify the local tmux server owner; nothing was stopped.");
 	const retained = new Set(selected.filter((p) => p.dead !== "0").map((p) => p.paneId));
-	const tracker = new SessionStopProcesses({ table, panes, selected, currentPid, uid, retained, label: "LFortran" });
+	const tracker = new SessionStopProcesses({ table, panes, selected, currentPid, uid, retained, label: kind.label });
 	const others = (currentPanes) => currentPanes.filter((p) => p.sessionId !== original.sessionId);
 	let incomplete = false;
 	const rememberMarked = async (currentTable, currentPanes) => {
-		const found = await findMarked(currentTable, { owner, dir, lfortran: identity.lfortran, uid, since: Number(identity.createdAt) });
+		const found = await findMarked(currentTable, { owner, dir, lfortran: kind.program(identity), uid, since: Number(identity.createdAt), variable: kind.ownerEnv, label: kind.label, process: processName });
 		incomplete ||= found.incomplete;
 		tracker.rememberMarked(found.marked, currentTable, others(currentPanes));
 	};
@@ -705,10 +729,10 @@ export async function stopVerifiedJupyterSession({
 		const originalFingerprint = fingerprint(selected);
 		const repeatPanes = await readPanes(tmux);
 		const repeatTable = await snapshot();
-		const repeatIdentities = await readSessionIdentities(tmux);
+		const repeatIdentities = await readIdentities();
 		guardOwner(repeatIdentities);
 		const repeatSelected = sessionPanes(repeatPanes);
-		if (!repeatSelected.length || fingerprint(repeatSelected) !== originalFingerprint || !sameIdentity(identity, repeatIdentities.find((candidate) => candidate.sessionId === identity.sessionId)) ||
+		if (!repeatSelected.length || fingerprint(repeatSelected) !== originalFingerprint || !sameIdentity(identity, repeatIdentities.find((candidate) => candidate.sessionId === identity.sessionId), kind) ||
 			!repeatTable.some((p) => processKey(p) === processKey(server)) ||
 			selected.filter((pane) => pane.dead === "0").some((pane) => !repeatTable.some((p) => p.pid === pane.pid && tracker.owned.has(processKey(p))))) {
 			throw new Error("Session ownership changed while preparing shutdown; nothing was stopped.");
@@ -718,7 +742,7 @@ export async function stopVerifiedJupyterSession({
 		// again after them, from a fresh snapshot, before tmux acts.
 		const freshPanes = await readPanes(tmux);
 		const freshTable = await snapshot();
-		guardOwner(await readSessionIdentities(tmux));
+		guardOwner(await readIdentities());
 		const freshSelected = sessionPanes(freshPanes);
 		if (!freshSelected.length || fingerprint(freshSelected) !== originalFingerprint || !freshTable.some((p) => live(p) && processKey(p) === processKey(server)) ||
 			selected.filter((pane) => pane.dead === "0").some((pane) => !freshTable.some((p) => live(p) && p.pid === pane.pid && tracker.owned.has(processKey(p))))) {
@@ -732,15 +756,15 @@ export async function stopVerifiedJupyterSession({
 	}
 	// The comparison and the kill run in the same tmux command queue, so a
 	// changed or replaced session can't slip between them.
-	const same = [`#{==:${fingerprintFormat},${fingerprint(selected)}}`, `#{==:#{${JUPYTER_OPTIONS.owner}},${owner}}`];
-	for (const key of ["dir", "personPane", "helperPane"]) if (formatSafe(identity[key])) same.push(`#{==:#{${JUPYTER_OPTIONS[key]}},${identity[key]}}`);
+	const same = [`#{==:${fingerprintFormat},${fingerprint(selected)}}`, `#{==:#{${kind.options.owner}},${owner}}`];
+	for (const key of ["dir", ...kind.panes]) if (formatSafe(identity[key])) same.push(`#{==:#{${kind.options[key]}},${identity[key]}}`);
 	const condition = same.reduce((all, next) => `#{&&:${all},${next}}`);
 	const stopped = await tmux(["if-shell", "-F", "-t", original.sessionId, condition, `kill-session -t '${original.sessionId}'`, "display-message -p PI_REPL_STOP_CHANGED"]);
 	if (stopped.code !== 0 || stopped.stdout.includes("PI_REPL_STOP_CHANGED")) throw new Error(`tmux refused or could not complete the stop; no follow-up signals were sent. ${stopped.stderr.trim() || stopped.stdout.trim()}`);
 	async function inspect() {
 		const currentPanes = await readPanes(tmux);
 		const currentTable = await snapshot();
-		guardOwner(await readSessionIdentities(tmux));
+		guardOwner(await readIdentities());
 		const sameServer = currentTable.some((p) => processKey(p) === processKey(server));
 		if (sameServer && currentPanes.some((p) => p.serverPid === original.serverPid && p.sessionId === original.sessionId && p.createdAt === original.createdAt)) throw new Error("The original tmux session still exists; no follow-up signals were sent.");
 		await rememberMarked(currentTable, currentPanes);
@@ -749,7 +773,7 @@ export async function stopVerifiedJupyterSession({
 	// Immediately before each signal: fresh births and pane protections, and the marker still this session's alone.
 	const recheck = async () => {
 		const freshPanes = await readPanes(tmux);
-		guardOwner(await readSessionIdentities(tmux));
+		guardOwner(await readIdentities());
 		return tracker.refresh(await snapshot(), freshPanes);
 	};
 	let signals;

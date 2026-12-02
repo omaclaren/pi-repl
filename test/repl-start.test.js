@@ -274,7 +274,7 @@ test("repl_start requires a canonical explicit runtime; no send auto-start or de
 	const schema = f.tools.get("repl_start").parameters;
 	assert.ok(schema.required.includes("runtime"));
 	// LFortran's shared session starts through its own path, after the pane runtimes.
-	assert.deepEqual(schema.properties.runtime.enum, [...runtimes.map(([runtime]) => runtime), "lfortran"]);
+	assert.deepEqual(schema.properties.runtime.enum, [...runtimes.map(([runtime]) => runtime), "lfortran", "lean"]);
 	assert.equal(schema.properties.runtime.anyOf, undefined);
 	for (const runtime of [undefined, "", "bun", "unknown", "irb", "jshell"]) {
 		await assert.rejects(f.start({ runtime }), /explicit supported runtime/);

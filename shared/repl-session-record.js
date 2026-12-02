@@ -343,7 +343,13 @@ function serializeBoundedRecord(record) {
 }
 
 function writeRecordAtomically(record, options = {}) {
-	const root = ensurePrivateRoot(options);
+	// A bound write commits only in the directory it verified: one that's gone isn't made again.
+	let root;
+	if (options.rootKey === undefined) root = ensurePrivateRoot(options);
+	else {
+		assertBoundRoot(options);
+		root = getReplSessionRecordRoot(options);
+	}
 	const path = getReplSessionRecordPath(record.recordId, options);
 	if (existsSync(path)) assertSafeRecordFile(path);
 	const bounded = serializeBoundedRecord(record);
@@ -392,8 +398,17 @@ function removeStaleLockSync(lockPath, staleMs) {
 	}
 }
 
+// With `options.rootKey`, the record directory must be the one with that key: it's never made or repaired.
+function assertBoundRoot(options) {
+	if (options.rootKey === undefined) return;
+	if (readReplSessionRecordRootKey(options) !== options.rootKey) {
+		throw new Error(`the record directory ${getReplSessionRecordRoot(options)} has gone or been replaced since the session started`);
+	}
+}
+
 function acquireRecordLockSync(recordId, options = {}) {
-	ensurePrivateRoot(options);
+	if (options.rootKey === undefined) ensurePrivateRoot(options);
+	else assertBoundRoot(options);
 	const lockPath = getRecordLockPath(recordId, options);
 	const deadline = Date.now() + Math.max(0, Number(options.lockWaitMs ?? RECORD_LOCK_WAIT_MS));
 	const token = randomUUID();
@@ -444,10 +459,16 @@ export function ensureReplSessionRecord(recordId, identity, options = {}) {
 	}
 }
 
+/**
+ * Adds or updates an entry, under the record's lock. With `options.rootKey`, the key of the record
+ * directory the session bound, the directory is checked before the lock is taken and again once it's
+ * held, so that a directory replaced meanwhile isn't written to, or made again.
+ */
 export function upsertReplSessionRecordEntry(recordId, identity, input, options = {}) {
 	assertRecordId(recordId);
 	const release = acquireRecordLockSync(recordId, options);
 	try {
+		assertBoundRoot(options);
 		const record = readRecordUnlocked(recordId, identity, options) || makeEmptyRecord(recordId, identity);
 		const existingIndex = record.entries.findIndex((entry) => entry.id === input.id);
 		const existing = existingIndex >= 0 ? record.entries[existingIndex] : null;

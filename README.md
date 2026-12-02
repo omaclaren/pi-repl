@@ -55,6 +55,7 @@ tmux attach -t pi-repl-julia
 | C++ (experimental) | `cpp` | `cling` | `pi-repl-cpp` |
 | Rust (experimental) | `rust` | `evcxr` | `pi-repl-rust` |
 | Fortran (experimental) | `lfortran` | `lfortran` built from `main` | `pi-repl-lfortran` |
+| Lean (experimental) | `lean` | a Lean project, and a built [leanprover-community/repl](https://github.com/leanprover-community/repl) | `pi-repl-lean` |
 
 Sessions start through your normal interactive login shell, in Pi's working directory, so they find the interpreters you use yourself. pi-repl doesn't install or repair them. Python and IPython share one session. The [runtime notes](docs/runtimes.md) say how each runtime takes submitted code and what to expect from it.
 
@@ -71,6 +72,12 @@ Sessions start through your normal interactive login shell, in Pi's working dire
 `lfortran` needs a build of LFortran's `main` branch with its shared session (`lfortran --connect`); no release has it yet. You work at LFortran's own prompt in the session's first window, and Pi's cells go to the same kernel through pi-repl's helper in the second, so you share variables and procedures. When one of Pi's cells reaches a READ, Pi answers with `repl_input`, or you can with `/repl input <text>`. Cells you run at your own prompt are recorded under your name too, so the agent is told of them, best effort ([details](docs/runtimes.md#lfortran-sessions-experimental)).
 
 For now, a runtime error in any cell ends the session for everyone, a cell's output arrives when it ends, and a running cell can't be interrupted.
+
+### Lean sessions (experimental)
+
+`lean` shares a Lean session in the Lean project you start it from, as a scratchpad beside the project's files: `#check`, `#eval`, quick `example … := by …` attempts with the goal shown at each `sorry`, and small lemmas, with the project's imports, such as Mathlib, loaded once and kept. pi-repl's helper runs [leanprover-community/repl](https://github.com/leanprover-community/repl), built for the project's Lean version, and its window shows each cell and its result; you send yours with `/repl send lean`, or `agent-repl send lean` and `agent-repl-lean` outside Pi, and every cell is recorded. A cell Lean reports an error for keeps nothing, so you can fix it and send it again under the same names ([details](docs/runtimes.md#lean-sessions-experimental)).
+
+Nothing installs Lean, fetches the project's dependencies or builds the REPL for you (the start checks they're in place first), a running cell can't be interrupted, and a session with Mathlib used 3–8 GB in testing.
 
 ## Commands
 
@@ -150,6 +157,8 @@ Set these in Pi's environment before starting it.
 | `PI_REPL_PYTHON` | a command | Start Python with this command, such as `.venv/bin/python` or `uv run python`, in place of `python` (or `python3` where there's no `python`); IPython starts as the command with `-m IPython` |
 | `PI_REPL_JULIA` | a command | Start Julia with this command, such as `julia --project=@.`, in place of `julia` |
 | `PI_REPL_LFORTRAN` | an absolute path | The `lfortran` binary for a new LFortran session, in place of the one your login shell finds |
+| `PI_REPL_LEAN_REPL` | an absolute path | A built `repl` binary for a new Lean session, in place of one on the project's Lake `PATH` |
+| `PI_REPL_LEAN_IMPORTS` | module names | What a new Lean session imports, space-separated; empty for none. Unset: Mathlib if the project requires it, else none |
 | `PI_REPL_USER_NAME` | a name | Record your sends under this name |
 | `PI_REPL_AGENT_LABEL` | a label | The agent's name in the record when these tools run outside Pi (`Pi` by default) |
 

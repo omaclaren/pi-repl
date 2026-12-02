@@ -171,7 +171,7 @@ test("repl_start, repl_send, a READ answered with repl_input and /repl input, re
 	await until(async () => /^Completed\./.test(text(await f.status({ target: "lfortran", execution: slow.details.executionId }))), { what: "the slow cell to finish" });
 	assert.match(text(await f.status({ execution: slow.details.submissionId })), /^Completed\./, "a submission ID finds it too");
 	await assert.rejects(f.status({ target: "lfortran", execution: "pi-never-sent-1234" }), /No cell with that ID reached this LFortran session/);
-	await assert.rejects(f.status({ target: "python", execution: slow.details.executionId }), /for LFortran cells/);
+	await assert.rejects(f.status({ target: "python", execution: slow.details.executionId }), /for LFortran and Lean cells/);
 	const status = text(await f.status({ target: "lfortran" }));
 	assert.match(status, /The person's prompt: at LFortran's prompt[\s\S]*The helper and kernel: ready/);
 	assert.match(text(await f.status()), /Shared LFortran session: pi-repl-lfortran/);
